@@ -226,8 +226,26 @@
   const fmt = (n, d = 0) => Number.isFinite(n) ? n.toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}) : "–";
   const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
+  const num = (v, dflt = 0) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : dflt; };
+
+  // Rebuild state from saved or imported data: every field falls back to EXAMPLE,
+  // numbers are coerced, and load rows get a fixed shape. Returns null if s isn't settings.
+  function normalize(s) {
+    if (!s || typeof s !== "object" || !Array.isArray(s.loads)) return null;
+    const out = structuredClone(EXAMPLE);
+    for (const f of FIELDS) {
+      const v = Number(s[f]);
+      if (s[f] !== null && s[f] !== "" && Number.isFinite(v)) out[f] = v;
+    }
+    if (![12, 24, 48].includes(out.sysV)) out.sysV = EXAMPLE.sysV;
+    out.loads = s.loads.filter(Array.isArray).map(r => [
+      String(r[0] ?? "Device").slice(0, 80), num(r[1]), Math.min(24, num(r[2])), num(r[3], 1), r[4] === "AC" ? "AC" : "DC"
+    ]);
+    return out;
+  }
+
   function load() {
-    try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && Array.isArray(s.loads)) return s; } catch (e) {}
+    try { const s = normalize(JSON.parse(localStorage.getItem(KEY))); if (s) return s; } catch (e) {}
     return structuredClone(EXAMPLE);
   }
   function save(state) { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
@@ -242,9 +260,9 @@
     tb.innerHTML = state.loads.map((r, i) => `
       <tr data-i="${i}">
         <td><input type="text" data-k="0" value="${esc(r[0])}" aria-label="Device"></td>
-        <td class="num"><input type="number" data-k="1" value="${r[1]}" min="0" step="1" aria-label="Watts"></td>
-        <td class="num"><input type="number" data-k="2" value="${r[2]}" min="0" max="24" step="0.1" aria-label="Hours per day"></td>
-        <td class="num"><input type="number" data-k="3" value="${r[3]}" min="0" step="1" aria-label="Quantity"></td>
+        <td class="num"><input type="number" data-k="1" value="${num(r[1])}" min="0" step="1" aria-label="Watts"></td>
+        <td class="num"><input type="number" data-k="2" value="${num(r[2])}" min="0" max="24" step="0.1" aria-label="Hours per day"></td>
+        <td class="num"><input type="number" data-k="3" value="${num(r[3])}" min="0" step="1" aria-label="Quantity"></td>
         <td><select data-k="4" aria-label="DC or AC"><option${r[4]==="DC"?" selected":""}>DC</option><option${r[4]==="AC"?" selected":""}>AC</option></select></td>
         <td class="num" data-wh></td>
         <td><button class="x" data-del aria-label="Remove row">×</button></td>
@@ -257,7 +275,7 @@
       state[f] = f === "sysV" ? Number(v) : parseFloat(v);
     }
   }
-  function writeInputs() { for (const f of FIELDS) $(f).value = state[f]; }
+  function writeInputs() { for (const f of FIELDS) $(f).value = Number.isFinite(state[f]) ? state[f] : ""; }
 
   function kpi(label, value, sub, cls = "") {
     return `<div class="kpi"><small>${label}</small><b class="${cls}">${value}</b><small>${sub || ""}</small></div>`;
@@ -269,19 +287,20 @@
     let dcWh = 0, acWh = 0;
     const rows = $("loads").querySelectorAll("tbody tr");
     state.loads.forEach((r, i) => {
-      const wh = (+r[1] || 0) * (+r[2] || 0) * (+r[3] || 0);
+      const wh = num(r[1]) * Math.min(24, num(r[2])) * num(r[3]);
       if (r[4] === "AC") acWh += wh; else dcWh += wh;
       const cell = rows[i] && rows[i].querySelector("[data-wh]");
       if (cell) cell.textContent = fmt(wh);
     });
-    const invWh = acWh / (state.invEff || 0.9) + (state.invIdle || 0) * (state.invHours || 0);
+    const invWh = acWh / (state.invEff > 0 ? state.invEff : 0.9) + num(state.invIdle) * Math.min(24, num(state.invHours));
     const dayWh = dcWh + invWh;
     const dayAh = dayWh / V;
     $("loadTotal").textContent = `${fmt(dayWh)} Wh (${fmt(dayAh)} Ah)`;
 
-    const usableWh = state.battAh * V * state.usable;
+    const BATT_EFF = 0.95;  // same factor in "Days without sun" and "Battery for target"
+    const usableWh = state.battAh * V * state.usable * BATT_EFF;
     const days = dayWh > 0 ? usableWh / dayWh : Infinity;
-    const needAh = dayWh * state.targetDays / (state.usable * 0.95) / V;
+    const needAh = dayWh * state.targetDays / (state.usable * BATT_EFF) / V;
     const needWorst = dayWh / (state.pshWorst * state.derate);
     const needBest = dayWh / (state.pshBest * state.derate);
     const prodWorst = state.arrayW * state.pshWorst * state.derate;
@@ -289,7 +308,7 @@
     const balWorst = prodWorst - dayWh;
 
     $("kpis").innerHTML =
-      kpi("Daily use", `${fmt(dayWh)} Wh`, `${fmt(dayAh)} Ah at ${state.sysV} V · AC share ${fmt(invWh)} Wh`) +
+      kpi("Daily use", `${fmt(dayWh)} Wh`, `${fmt(dayAh)} Ah at ${state.sysV} V · via inverter ${fmt(invWh)} Wh`) +
       kpi("Days without sun", fmt(days, 1), `from ${fmt(state.battAh)} Ah × ${fmt(state.usable * 100)}% usable`,
           days >= state.targetDays ? "ok" : days >= state.targetDays / 2 ? "warn" : "bad") +
       kpi("Battery for target", `${fmt(needAh)} Ah`, `${fmt(state.targetDays, 1)} days at ${state.sysV} V`) +
@@ -302,12 +321,13 @@
     // string check
     const vocString = state.voc * state.nSeries;
     const vocCold = vocString * (1 + (state.coef / 100) * (state.tMin - 25));
-    const margin = state.ctrlMaxV > 0 ? (state.ctrlMaxV - vocCold) / state.ctrlMaxV : NaN;
-    const sCls = vocCold > state.ctrlMaxV ? "bad" : margin < 0.05 ? "warn" : "ok";
-    const sTxt = vocCold > state.ctrlMaxV ? "OVER LIMIT: can damage the controller" : margin < 0.05 ? "Too close to the limit" : "OK";
+    const haveMax = state.ctrlMaxV > 0 && Number.isFinite(vocCold);
+    const margin = haveMax ? (state.ctrlMaxV - vocCold) / state.ctrlMaxV : NaN;
+    const sCls = !haveMax ? "warn" : vocCold > state.ctrlMaxV ? "bad" : margin < 0.05 ? "warn" : "ok";
+    const sTxt = !haveMax ? "Enter panel Voc and controller max" : vocCold > state.ctrlMaxV ? "OVER LIMIT: can damage the controller" : margin < 0.05 ? "Too close to the limit" : "OK";
     $("stringOut").innerHTML =
       kpi("String Voc at 25 °C", `${fmt(vocString, 1)} V`) +
-      kpi(`String Voc at ${fmt(state.tMin)} °C`, `${fmt(vocCold, 1)} V`, margin >= 0 ? `${fmt(margin * 100)}% below the controller max` : `${fmt(-margin * 100, 1)}% over the controller max`, sCls) +
+      kpi(`String Voc at ${fmt(state.tMin)} °C`, `${fmt(vocCold, 1)} V`, !haveMax ? "" : margin >= 0 ? `${fmt(margin * 100)}% below the controller max` : `${fmt(-margin * 100, 1)}% over the controller max`, sCls) +
       kpi("Status", sTxt, "", sCls);
 
     // controller
@@ -324,7 +344,7 @@
   $("loads").addEventListener("input", e => {
     const tr = e.target.closest("tr[data-i]"); if (!tr) return;
     const i = +tr.dataset.i, k = +e.target.dataset.k;
-    state.loads[i][k] = k === 0 || k === 4 ? e.target.value : parseFloat(e.target.value) || 0;
+    state.loads[i][k] = k === 0 || k === 4 ? e.target.value : num(parseFloat(e.target.value));
     calc();
   });
   $("loads").addEventListener("click", e => {
@@ -343,7 +363,7 @@
   };
   $("import").onclick = () => {
     const txt = window.prompt("Paste settings JSON:"); if (!txt) return;
-    try { const s = JSON.parse(txt); if (!Array.isArray(s.loads)) throw 0; state = Object.assign(structuredClone(EXAMPLE), s); writeInputs(); renderLoads(); calc(); }
+    try { const s = normalize(JSON.parse(txt)); if (!s) throw 0; state = s; writeInputs(); renderLoads(); calc(); }
     catch (e) { alert("That doesn't look like settings from this page."); }
   };
 
